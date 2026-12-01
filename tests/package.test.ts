@@ -68,7 +68,7 @@ test("Pi installs the package and discovers both tools and skill with an empty h
 		const loaded = JSON.parse(result.stdout.trim());
 		expect(loaded.errors).toEqual([]);
 		expect(loaded.diagnostics).toEqual([]);
-		expect(loaded.tools).toEqual(["tl_dw_analyze", "tl_dw_video"]);
+		expect(loaded.tools).toEqual(["tl_dw_analyze", "tl_dw_status", "tl_dw_video"]);
 		expect(loaded.commands).toEqual(["tl-dw-analyze"]);
 		expect(loaded.skills).toEqual(["tl-dw"]);
 	} finally {

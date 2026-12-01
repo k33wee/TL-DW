@@ -76,6 +76,8 @@ interface WorkflowOptions {
 	planning_request?: string;
 	max_model_calls?: number;
 	max_images?: number;
+	background?: boolean;
+	notify?: boolean;
 }
 
 interface DocumentPart {
@@ -221,6 +223,8 @@ const WORKFLOW_PARAMETERS = {
 	planning_request: Type.Optional(Type.String({ maxLength: 4000, description: "User's requested planning focus; proposed estimates remain distinct from meeting commitments." })),
 	max_model_calls: Type.Optional(Type.Integer({ minimum: 1, description: "Hard cap on new model calls in this invocation, including document analysis and synthesis. Refuses before calls if exceeded." })),
 	max_images: Type.Optional(Type.Integer({ minimum: 0, description: "Hard cap on images to send in this invocation. Refuses rather than silently dropping evidence." })),
+	background: Type.Optional(Type.Boolean({ description: "Run as a detached background job (default true): the tool returns a job id immediately, progress with percentage and ETA is written to pi-analysis/progress.json, tl_dw_status reports or waits for it, and a completion message is injected into the session when the report is ready. Set false only to block the conversation until the report is complete." })),
+	notify: Type.Optional(Type.Boolean({ description: "For background jobs, inject a completion message into the session so the agent presents the report (default true). Failure and cancellation notices are always delivered." })),
 };
 
 const VIDEO_TOOL_PARAMETERS = Type.Object({
@@ -283,79 +287,15 @@ export default function tlDwExtension(pi: ExtensionAPI) {
 		},
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const options = params as VideoToolParameters;
-			const operationSignal = signal ?? new AbortController().signal;
+			if (options.background !== false) return startBackgroundJob(pi, ctx, options, "video");
 			try {
-				await ctx.modelRegistry.refresh();
-				const model = await selectVisionModel(ctx, options.model, true);
-				if (!model) throw new Error("No vision model was selected.");
-
-				const preparation = await prepareVideo(
-					options,
-					ctx.cwd,
-					operationSignal,
-					(message) => {
+				const { result, preparation, report } = await runVideoWorkflow(options, ctx, signal ?? new AbortController().signal, {
+					onPreparing: (message, details) => {
 						ctx.ui.setStatus("tl-dw", message);
-						onUpdate?.({
-							content: [{ type: "text", text: message }],
-							details: {
-								stage: "preparing",
-								videoPath: preparationPath(options.video, ctx.cwd),
-							} satisfies VideoToolDetails,
-						});
+						onUpdate?.({ content: [{ type: "text", text: message }], details });
 					},
-				);
-
-				onUpdate?.({
-					content: [{ type: "text", text: "Local preparation complete; analyzing the TL-DW bundle..." }],
-					details: {
-						stage: "analyzing",
-						videoPath: preparation.videoPath,
-						artifactDir: preparation.artifactDir,
-						manifestPath: preparation.manifestPath,
-					} satisfies VideoToolDetails,
 				});
-
-				const { bundle, raw } = await loadBundle(preparation.manifestPath);
-				const signature = await computeBundleSignature(raw, bundle, preparation.artifactDir);
-				const result = await analyzeBundle({
-					ctx,
-					model,
-					bundle,
-					artifactDir: preparation.artifactDir,
-					signature,
-					force: options.force ?? false,
-					workflow: options,
-					signal: operationSignal,
-				});
-				const report = await readFile(result.reportPath, "utf8");
-				const clippedReport = truncateUtf8(report, MAX_TOOL_REPORT_BYTES);
-				const clipped = clippedReport.length < report.length
-					? `${clippedReport}\n\n[Report truncated in the tool result. Read the complete file at ${result.reportPath}]`
-					: report;
-				const details: VideoToolDetails = {
-					stage: "complete",
-					videoPath: preparation.videoPath,
-					artifactDir: preparation.artifactDir,
-					manifestPath: preparation.manifestPath,
-					reportPath: result.reportPath,
-					model: result.model,
-					sectionsProcessed: result.sectionsProcessed,
-					sectionsReused: result.sectionsReused,
-				};
-				return {
-					content: [{
-						type: "text",
-						text: [
-							`TL-DW report: ${result.reportPath}`,
-							`Artifacts: ${preparation.artifactDir}`,
-							`Model: ${result.model}; ${result.sectionsProcessed} sections analyzed, ${result.sectionsReused} reused.`,
-							"",
-							clipped,
-						].join("\n"),
-					}],
-					details,
-					usage: result.usage,
-				};
+				return formatVideoResult(result, preparation, report);
 			} finally {
 				ctx.ui.setStatus("tl-dw", undefined);
 			}
@@ -375,24 +315,33 @@ export default function tlDwExtension(pi: ExtensionAPI) {
 		executionMode: "sequential",
 		annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
 		async execute(_id, params, signal, onUpdate, ctx) {
+			const options = params as AnalyzeToolParameters;
+			if (options.background !== false) return startBackgroundJob(pi, ctx, options, "analyze");
 			try {
-				await ctx.modelRegistry.refresh();
-				const model = await selectVisionModel(ctx, params.model, true);
-				if (!model) throw new Error("No model selected.");
-				const operationSignal = signal ?? new AbortController().signal;
-				const manifestPath = await resolveManifestPath(params.input, ctx.cwd);
-				const artifactDir = path.dirname(manifestPath);
-				await attachDocuments(params.attachments ?? [], artifactDir, ctx.cwd, operationSignal);
-				const { bundle, raw } = await loadBundle(manifestPath);
-				const result = await analyzeBundle({ ctx, model, bundle, artifactDir,
-					signature: await computeBundleSignature(raw, bundle, artifactDir),
-					force: params.force ?? false, workflow: params, signal: operationSignal });
-				const report = await readFile(result.reportPath, "utf8");
+				const { result, artifactDir, report } = await runAnalyzeWorkflow(options, ctx, signal ?? new AbortController().signal, {
+					onPrepared: (details) => onUpdate?.({ content: [{ type: "text", text: `Analyzing ${details.sections} TL-DW sections...` }], details }),
+				});
 				onUpdate?.({ content: [{ type: "text", text: `Report complete: ${result.reportPath}` }], details: { reportPath: result.reportPath } });
-				return { content: [{ type: "text", text: `TL-DW report: ${result.reportPath}\nArtifacts: ${artifactDir}\n${truncateUtf8(report, MAX_TOOL_REPORT_BYTES)}${Buffer.byteLength(report) > MAX_TOOL_REPORT_BYTES ? `\n[Truncated; read the complete report at ${result.reportPath}]` : ""}` }], details: result, usage: result.usage };
+				return formatAnalyzeResult(result, artifactDir, report);
 			} finally {
 				ctx.ui.setStatus("tl-dw", undefined);
 			}
+		},
+	});
+
+	pi.registerTool({
+		name: "tl_dw_status",
+		label: "TL-DW job status",
+		description: "Report, wait for or cancel TL-DW background jobs started by tl_dw_video/tl_dw_analyze. Returns the live percentage, current phase, section counts, elapsed time and ETA read from the in-process job registry or from pi-analysis/progress.json (for a job run by another Pi process). Prefer waiting for the automatic completion message; use wait with a bounded wait_seconds only when the user explicitly asks to follow progress.",
+		parameters: Type.Object({
+			action: Type.Optional(Type.Union([Type.Literal("status"), Type.Literal("wait"), Type.Literal("cancel")], { description: "status (default): snapshot now; wait: poll up to wait_seconds; cancel: abort the job, keeping completed checkpoints." })),
+			target: Type.Optional(Type.String({ description: "Job id, a unique part of its label, or an artifact directory / analysis.json path (reads pi-analysis/progress.json). Omit to list every known job." })),
+			wait_seconds: Type.Optional(Type.Integer({ minimum: 0, maximum: 120, description: "Maximum blocking time for action=wait (default 30, hard cap 120)." })),
+		}),
+		executionMode: "sequential",
+		annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			return statusJobs(params.action ?? "status", params.target, params.wait_seconds, ctx.cwd);
 		},
 	});
 
@@ -435,6 +384,22 @@ export default function tlDwExtension(pi: ExtensionAPI) {
 				const artifactDir = path.dirname(manifestPath);
 				await attachDocuments(parsed.attachments, artifactDir, ctx.cwd, ctx.signal ?? new AbortController().signal);
 				const signature = await computeBundleSignature(raw, bundle, artifactDir);
+				// The command runs synchronously (loader in the TUI, plain await in print/RPC
+				// mode); progress.json still gives external observers a percentage.
+				const progress = createProgress({
+					job: {
+						id: `tldw-cmd-${Date.now().toString(36)}`,
+						label: path.basename(artifactDir),
+						kind: "analyze",
+						target: manifestPath,
+						status: "running",
+						startedAt: Date.now(),
+						controller: new AbortController(),
+						notify: false,
+					},
+					progressPath: path.join(artifactDir, PROGRESS_FILE),
+					onStatus: (status) => safeSetStatus(ctx, status),
+				});
 
 				const run = (signal: AbortSignal) =>
 					analyzeBundle({
@@ -446,7 +411,17 @@ export default function tlDwExtension(pi: ExtensionAPI) {
 						force: parsed.force,
 						workflow: parsed,
 						signal,
-					});
+						progress,
+					}).then(
+						(result) => {
+							progress.finish("complete", `report ready: ${result.reportPath}`, { reportPath: result.reportPath, artifactDir });
+							return result;
+						},
+						(error: unknown) => {
+							progress.finish(signal.aborted ? "cancelled" : "failed", error instanceof Error ? error.message : String(error), { artifactDir });
+							throw error;
+						},
+					);
 
 				let result: AnalysisResult | null = null;
 				if (ctx.mode === "tui") {
@@ -468,6 +443,679 @@ export default function tlDwExtension(pi: ExtensionAPI) {
 			}
 		},
 	});
+
+	pi.on("session_start", async () => {
+		runtimeDisposed = false;
+		pruneJobs();
+	});
+	pi.on("session_shutdown", async () => {
+		// The old runtime's ctx and model registry die with it: stop in-flight
+		// model calls; checkpoints on disk make the job resumable.
+		runtimeDisposed = true;
+		for (const job of jobs.values()) {
+			if (job.status === "running") job.controller.abort();
+		}
+	});
+}
+
+// ---------------------------------------------------------------------------
+// Background jobs, progress reporting and shared workflows
+// ---------------------------------------------------------------------------
+
+type JobStatus = "running" | "complete" | "failed" | "cancelled" | "interrupted";
+
+interface AnalyzeToolParameters extends WorkflowOptions {
+	input: string;
+	model?: string;
+	force?: boolean;
+	attachments?: string[];
+}
+
+interface AnalysisUpdate {
+	message: string;
+	/** Model calls already finished in this phase. */
+	callsDone: number;
+	/** Model calls planned for this phase including synthesis, or null when unknown. */
+	callsTotal: number | null;
+	section: number | null;
+	sections: number | null;
+}
+
+export interface AnalysisProgressReporter {
+	analyzing(update: AnalysisUpdate): void;
+	callStarted(): void;
+	callFinished(): void;
+}
+
+export interface ProgressState {
+	job_id: string;
+	kind: "video" | "analyze";
+	label: string;
+	status: JobStatus;
+	phase: "preparing" | "analyzing" | JobStatus;
+	/** Progress inside the current phase, 0-100. Preparation values are time estimates. */
+	percent: number;
+	percent_estimated: boolean;
+	message: string;
+	calls_done: number;
+	calls_total: number | null;
+	section: number | null;
+	sections: number | null;
+	started_at: string;
+	updated_at: string;
+	elapsed_sec: number;
+	eta_sec: number | null;
+	artifact_dir?: string;
+	report_path?: string;
+	error?: string;
+}
+
+interface TlDwJob {
+	id: string;
+	label: string;
+	kind: "video" | "analyze";
+	target: string;
+	status: JobStatus;
+	startedAt: number;
+	finishedAt?: number;
+	controller: AbortController;
+	notify: boolean;
+	artifactDir?: string;
+	progressPath?: string;
+	progress?: ProgressState;
+	result?: AnalysisResult;
+	error?: string;
+}
+
+interface JobStatusDetails {
+	jobs: ProgressState[];
+}
+
+const PROGRESS_FILE = path.join("pi-analysis", "progress.json");
+const JOB_RETENTION_MS = 24 * 60 * 60 * 1000;
+const PROGRESS_STALE_MS = 10 * 60 * 1000;
+const jobs = new Map<string, TlDwJob>();
+let runtimeDisposed = false;
+
+function newJobId(): string {
+	return `tldw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function clampPercent(value: number): number {
+	return Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
+}
+
+/** Mirrors the Python preparation's artifact directory slug. */
+export function safeSlug(value: string): string {
+	const ascii = value.normalize("NFKD").replace(/[^\x00-\x7F]/g, "");
+	return ascii.replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-+|-+$/g, "").toLowerCase() || "document";
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function pruneJobs(): void {
+	const cutoff = Date.now() - JOB_RETENTION_MS;
+	for (const [id, job] of jobs) {
+		if (job.status !== "running" && (job.finishedAt ?? job.startedAt) < cutoff) jobs.delete(id);
+	}
+}
+
+function findJob(target: string): TlDwJob | undefined {
+	const needle = target.trim();
+	if (!needle) return undefined;
+	const all = [...jobs.values()];
+	return all.find((job) => job.id === needle)
+		?? all.find((job) => job.id.startsWith(needle) || job.target === needle)
+		?? all.filter((job) => job.label.includes(needle)).sort((a, b) => b.startedAt - a.startedAt)[0];
+}
+
+function safeSetStatus(ctx: ExtensionContext, status: string | undefined): void {
+	if (runtimeDisposed) return;
+	try {
+		ctx.ui.setStatus("tl-dw", status);
+	} catch {
+		// The runtime may have been replaced between the check and the call.
+	}
+}
+
+export function formatAnalysisUpdate(update: AnalysisUpdate): string {
+	const count = update.section !== null && update.sections !== null ? `${update.section}/${update.sections}` : "";
+	const percent = update.callsTotal ? ` (${Math.round((update.callsDone / update.callsTotal) * 100)}%)` : "";
+	return `TL-DW${count ? ` ${count}` : ""}${percent}: ${update.message}`;
+}
+
+export function formatProgressLine(state: ProgressState): string {
+	const eta = state.eta_sec !== null && state.status === "running" ? `, ETA ${formatTime(state.eta_sec)}` : "";
+	const estimate = state.percent_estimated ? " (est.)" : "";
+	const where = state.sections !== null && state.section !== null && state.phase === "analyzing"
+		? `, section ${state.section}/${state.sections}`
+		: "";
+	const prefix = `"${state.label}" (${state.job_id}) ${state.status}`;
+	if (state.status !== "running") {
+		const tail = state.report_path ? `report: ${state.report_path}` : state.error ? `error: ${state.error}` : state.message;
+		return `${prefix} — ${state.phase}, elapsed ${formatTime(state.elapsed_sec)}${tail ? `; ${tail}` : ""}`;
+	}
+	return `${prefix} — ${state.phase} ${Math.round(state.percent)}%${estimate}${where}, elapsed ${formatTime(state.elapsed_sec)}${eta}; ${state.message}`;
+}
+
+function preparationMilestone(line: string): { percent: number; estimated: boolean } | undefined {
+	if (/Preflight:/.test(line)) return { percent: 2, estimated: false };
+	if (/Extracting mono/.test(line)) return { percent: 5, estimated: false };
+	if (/Reusing verified extracted audio/.test(line)) return { percent: 8, estimated: false };
+	if (/Transcribing speech/.test(line)) return { percent: 10, estimated: true };
+	if (/Reusing verified speech transcription/.test(line)) return { percent: 62, estimated: false };
+	if (/frames?/i.test(line)) return { percent: 72, estimated: true };
+	if (/Wrote transcript document/.test(line)) return { percent: 92, estimated: false };
+	if (/Pi bundle:/.test(line)) return { percent: 98, estimated: false };
+	return undefined;
+}
+
+/**
+ * Progress with a percentage for one job. Model-analysis percentages are exact
+ * (calls finished / calls planned); preparation percentages interpolate the
+ * Python stage milestones with elapsed time and are flagged as estimates.
+ */
+function createProgress(options: {
+	job: TlDwJob;
+	progressPath: string | undefined;
+	onStatus: (status: string | undefined) => void;
+}): AnalysisProgressReporter & {
+	state: ProgressState;
+	moveTo(progressPath: string): void;
+	preparingLine(message: string): void;
+	finish(status: JobStatus, message: string, extra?: { reportPath?: string; artifactDir?: string }): void;
+} {
+	const { job } = options;
+	let progressPath = options.progressPath;
+	const callDurations: number[] = [];
+	let callStartedAt: number | undefined;
+	let lastWrite = 0;
+	let ticker: ReturnType<typeof setInterval> | undefined;
+	let durationSec: number | undefined;
+	let device = "cpu";
+	let basePercent = 0;
+	let estimated = false;
+	let phaseStartedAt = Date.now();
+	const state: ProgressState = {
+		job_id: job.id,
+		kind: job.kind,
+		label: job.label,
+		status: "running",
+		phase: job.kind === "video" ? "preparing" : "analyzing",
+		percent: 0,
+		percent_estimated: false,
+		message: "starting",
+		calls_done: 0,
+		calls_total: null,
+		section: null,
+		sections: null,
+		started_at: new Date(job.startedAt).toISOString(),
+		updated_at: new Date(job.startedAt).toISOString(),
+		elapsed_sec: 0,
+		eta_sec: null,
+	};
+	if (job.kind === "analyze") state.message = "preflight";
+	job.progress = state;
+	const render = (): string => {
+		switch (state.phase) {
+			case "preparing": {
+				const estimate = state.percent_estimated ? " (est.)" : "";
+				const eta = state.eta_sec !== null ? ` · ETA ${formatTime(state.eta_sec)}` : "";
+				return `TL-DW preparing ${Math.round(state.percent)}%${estimate} · ${state.message} · ${formatTime(state.elapsed_sec)}${eta}`;
+			}
+			case "analyzing":
+				return formatAnalysisUpdate({ message: state.message, callsDone: state.calls_done, callsTotal: state.calls_total, section: state.section, sections: state.sections })
+					+ ` · ${formatTime(state.elapsed_sec)}${state.eta_sec !== null ? ` · ETA ${formatTime(state.eta_sec)}` : ""}`;
+			default:
+				return `TL-DW ${state.phase}: ${state.message}`;
+		}
+	};
+	const publish = (force = false) => {
+		const now = Date.now();
+		state.updated_at = new Date(now).toISOString();
+		state.elapsed_sec = Math.max(0, Math.round((now - job.startedAt) / 1000));
+		if (force || now - lastWrite >= 1000) {
+			lastWrite = now;
+			options.onStatus(render());
+			const target = progressPath;
+			if (target) {
+				void mkdir(path.dirname(target), { recursive: true })
+					.then(() => atomicWriteJson(target, state))
+					.catch(() => {});
+			}
+		}
+	};
+	const stopTicker = () => {
+		if (ticker) clearInterval(ticker);
+		ticker = undefined;
+	};
+	const tick = () => {
+		if (state.phase !== "preparing" || !estimated || durationSec === undefined) return;
+		const visuals = basePercent >= 70;
+		const expected = durationSec * (visuals ? 0.08 : device === "gpu" ? 0.1 : 1.1);
+		const elapsed = (Date.now() - phaseStartedAt) / 1000;
+		const target = visuals ? 92 : 62;
+		state.percent = clampPercent(basePercent + (target - basePercent) * Math.min(1, elapsed / Math.max(1, expected)));
+		state.eta_sec = Math.max(0, Math.round(expected - elapsed));
+		publish();
+	};
+	const moveTo = (next: string) => {
+		progressPath = next;
+		job.progressPath = next;
+		publish(true);
+	};
+	const preparingLine = (message: string) => {
+		const line = message.replace(/^TL-DW:\s*/, "").trim();
+		if (!line) return;
+		const preflight = /Preflight:\s*([\d.]+)s/.exec(line);
+		if (preflight) durationSec = parseFloat(preflight[1]);
+		const whisperDevice = /Whisper device:\s*(\S+)/.exec(line);
+		if (whisperDevice) device = whisperDevice[1];
+		const milestone = preparationMilestone(line);
+		if (milestone) {
+			basePercent = milestone.percent;
+			estimated = milestone.estimated;
+			phaseStartedAt = Date.now();
+			state.percent = clampPercent(Math.max(state.percent, basePercent));
+			state.percent_estimated = estimated;
+			state.eta_sec = null;
+		}
+		state.phase = "preparing";
+		state.message = line;
+		if (!ticker && estimated) {
+			ticker = setInterval(tick, 15_000);
+			ticker.unref?.();
+		}
+		publish();
+	};
+	return {
+		state,
+		moveTo,
+		preparingLine,
+		analyzing(update) {
+			stopTicker();
+			state.phase = "analyzing";
+			state.message = update.message;
+			state.calls_done = update.callsDone;
+			state.calls_total = update.callsTotal;
+			state.section = update.section;
+			state.sections = update.sections;
+			state.percent_estimated = false;
+			if (update.callsTotal !== null) state.percent = clampPercent((update.callsDone / update.callsTotal) * 100);
+			if (update.callsTotal !== null && callDurations.length) {
+				const average = callDurations.reduce((sum, value) => sum + value, 0) / callDurations.length;
+				const remaining = Math.max(0, update.callsTotal - update.callsDone);
+				// The synthesis call reads every section note and writes the full report: weigh it heavier.
+				state.eta_sec = Math.round(average * Math.max(0, remaining - 1) + average * 4);
+			} else {
+				state.eta_sec = null;
+			}
+			publish();
+		},
+		callStarted() {
+			callStartedAt = Date.now();
+		},
+		callFinished() {
+			if (callStartedAt === undefined) return;
+			callDurations.push((Date.now() - callStartedAt) / 1000);
+			callStartedAt = undefined;
+		},
+		finish(status, message, extra = {}) {
+			stopTicker();
+			state.status = status;
+			state.phase = status;
+			state.message = message;
+			state.eta_sec = null;
+			state.percent_estimated = false;
+			if (status === "complete") state.percent = 100;
+			if (extra.reportPath) state.report_path = extra.reportPath;
+			if (extra.artifactDir) state.artifact_dir = extra.artifactDir;
+			if (status !== "complete") state.error = message;
+			publish(true);
+		},
+	};
+}
+
+async function startBackgroundJob(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	options: VideoToolParameters | AnalyzeToolParameters,
+	kind: "video" | "analyze",
+): Promise<{ content: Array<TextContent>; details: JobStatusDetails }> {
+	await ctx.modelRegistry.refresh();
+	// Resolve the model now so a missing or non-image model fails in the tool result.
+	const model = await selectVisionModel(ctx, options.model, true);
+	if (!model) throw new Error(kind === "video" ? "No vision model was selected." : "No model selected.");
+	pruneJobs();
+	const job: TlDwJob = {
+		id: newJobId(),
+		label: "",
+		kind,
+		target: "",
+		status: "running",
+		startedAt: Date.now(),
+		controller: new AbortController(),
+		notify: options.notify !== false,
+	};
+	let progressPath: string | undefined;
+	if (kind === "analyze") {
+		const analyze = options as AnalyzeToolParameters;
+		const manifestPath = await resolveManifestPath(analyze.input, ctx.cwd);
+		job.target = manifestPath;
+		job.artifactDir = path.dirname(manifestPath);
+		job.label = path.basename(job.artifactDir);
+		progressPath = path.join(job.artifactDir, PROGRESS_FILE);
+	} else {
+		const video = options as VideoToolParameters;
+		const videoPath = preparationPath(video.video, ctx.cwd);
+		const stats = await stat(videoPath).catch(() => undefined);
+		if (!stats || (!stats.isFile() && !stats.isDirectory())) throw new Error(`TL-DW video/input directory not found: ${videoPath}`);
+		const outputDirectory = preparationPath(video.output_directory ?? path.join(ctx.cwd, "tl-dw-output"), ctx.cwd);
+		if (path.extname(outputDirectory).toLowerCase() === ".md") throw new Error("output_directory must be a directory, not a Markdown file.");
+		job.target = videoPath;
+		job.label = path.basename(videoPath);
+		progressPath = path.join(outputDirectory, stats.isFile() ? safeSlug(path.parse(videoPath).name) : "", PROGRESS_FILE);
+	}
+	const running = [...jobs.values()].filter((other) => other.status === "running");
+	const duplicate = running.find((other) => other.target === job.target);
+	if (duplicate) {
+		throw new Error(`TL-DW is already processing "${job.label}" in the background (${duplicate.id}); check it with tl_dw_status instead of starting a duplicate.`);
+	}
+	jobs.set(job.id, job);
+	const progress = createProgress({ job, progressPath, onStatus: (status) => safeSetStatus(ctx, status) });
+	if (kind === "video") progress.preparingLine("TL-DW: starting local video preparation");
+	else progress.analyzing({ message: "preflight", callsDone: 0, callsTotal: null, section: null, sections: null });
+	if (ctx.hasUI) {
+		try {
+			ctx.ui.notify(`TL-DW: "${job.label}" started in the background (${job.id})`, "info");
+		} catch {}
+	}
+	void runBackgroundJob(pi, ctx, job, options, progress).catch(() => {});
+	return {
+		content: [{
+			type: "text",
+			text: [
+				`TL-DW job ${job.id} is running in the background for "${job.label}" (${kind === "video" ? "preparation + analysis" : "prepared-bundle analysis"}).`,
+				`Progress file: ${progressPath ?? "in-memory only"}`,
+				"The conversation is not blocked. A completion message with the report path arrives automatically when the report is ready; call tl_dw_status (action=status, or action=wait with bounded wait_seconds when the user asks to follow progress) for the live percentage, ETA and section counts. Completed section checkpoints make the job resumable after a cancel or restart.",
+			].join("\n"),
+		}],
+		details: { jobs: [progress.state] } satisfies JobStatusDetails,
+	};
+}
+
+async function runBackgroundJob(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	job: TlDwJob,
+	options: VideoToolParameters | AnalyzeToolParameters,
+	progress: ReturnType<typeof createProgress>,
+): Promise<void> {
+	const signal = job.controller.signal;
+	try {
+		const outcome = job.kind === "video"
+			? await runVideoWorkflow(options as VideoToolParameters, ctx, signal, {
+					onPreparing: (message, details) => {
+						if (details.artifactDir) {
+							job.artifactDir = details.artifactDir;
+							progress.moveTo(path.join(details.artifactDir, PROGRESS_FILE));
+						}
+						progress.preparingLine(message);
+					},
+					progress,
+				})
+			: await runAnalyzeWorkflow(options as AnalyzeToolParameters, ctx, signal, {
+					progress,
+				});
+		job.result = outcome.result;
+		job.artifactDir = outcome.artifactDir;
+		job.status = "complete";
+		job.finishedAt = Date.now();
+		progress.finish("complete", `report ready: ${outcome.result.reportPath}`, { reportPath: outcome.result.reportPath, artifactDir: job.artifactDir });
+		announceJob(pi, ctx, job, true);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		job.error = message;
+		job.finishedAt = Date.now();
+		job.status = signal.aborted ? (runtimeDisposed ? "interrupted" : "cancelled") : "failed";
+		progress.finish(job.status, message, { artifactDir: job.artifactDir });
+		if (job.status !== "interrupted") announceJob(pi, ctx, job, false);
+	} finally {
+		if (![...jobs.values()].some((other) => other.status === "running")) safeSetStatus(ctx, undefined);
+	}
+}
+
+function announceJob(pi: ExtensionAPI, ctx: ExtensionContext, job: TlDwJob, success: boolean): void {
+	if (runtimeDisposed) return;
+	const result = job.result;
+	const text = success && result
+		? [
+				`[TL-DW] Background analysis finished — "${job.label}" (${job.id})`,
+				`Report: ${result.reportPath}`,
+				`Artifacts: ${job.artifactDir ?? path.dirname(result.reportPath)}`,
+				`Model: ${result.model}; ${result.sectionsProcessed} sections analyzed, ${result.sectionsReused} reused.`,
+				"The report file is the authoritative summary: read it completely before answering detailed questions, then give the user a concise completion note with its path.",
+			].join("\n")
+		: [
+				`[TL-DW] Background analysis ${job.status} — "${job.label}" (${job.id})`,
+				`Error: ${job.error ?? "unknown"}`,
+				`Artifacts: ${job.artifactDir ?? "not created"}`,
+				"Completed section checkpoints are retained; rerun tl_dw_analyze on the same bundle (or tl_dw_video with the same options) to resume without repaying them.",
+			].join("\n");
+	if (success && !job.notify) return;
+	if (ctx.hasUI) {
+		try {
+			ctx.ui.notify(`TL-DW: "${job.label}" ${success ? "complete" : job.status} — ${success && result ? result.reportPath : job.error ?? ""}`, success ? "info" : "error");
+		} catch {}
+	}
+	let idle = true;
+	try {
+		idle = ctx.isIdle();
+	} catch {}
+	try {
+		pi.sendMessage(
+			{
+				customType: "tl-dw-done",
+				content: text,
+				display: true,
+				details: { jobId: job.id, status: job.status, reportPath: result?.reportPath, artifactDir: job.artifactDir, error: job.error },
+			},
+			idle ? { triggerTurn: true, deliverAs: "followUp" } : { deliverAs: "followUp" },
+		);
+	} catch {
+		// Without a deliverable session the progress file and checkpoints still record the outcome.
+	}
+}
+
+async function readProgressFile(target: string, cwd: string): Promise<ProgressState | undefined> {
+	const expanded = target.startsWith("~/") ? path.join(homedir(), target.slice(2)) : target;
+	const candidate = path.resolve(cwd, expanded);
+	const details = await stat(candidate).catch(() => undefined);
+	let progressPath: string;
+	if (details?.isDirectory()) progressPath = path.join(candidate, PROGRESS_FILE);
+	else if (details?.isFile() && path.basename(candidate) === "analysis.json") progressPath = path.join(path.dirname(candidate), PROGRESS_FILE);
+	else if (details?.isFile() && path.basename(candidate) === "progress.json") progressPath = candidate;
+	else return undefined;
+	const value = await readJsonIfExists(progressPath);
+	return isRecord(value) && typeof value.job_id === "string" ? value as unknown as ProgressState : undefined;
+}
+
+export async function statusJobs(
+	action: "status" | "wait" | "cancel",
+	target: string | undefined,
+	waitSeconds: number | undefined,
+	cwd: string,
+): Promise<{ content: Array<TextContent>; details: JobStatusDetails; isError?: boolean }> {
+	pruneJobs();
+	const resolve = async (): Promise<{ job?: TlDwJob; state?: ProgressState }> => {
+		if (!target) return {};
+		const job = findJob(target);
+		if (job) return { job, state: job.progress };
+		return { state: await readProgressFile(target, cwd) };
+	};
+	const known = (runningOnly = false) => [...jobs.values()]
+		.filter((job) => !runningOnly || job.status === "running")
+		.sort((a, b) => b.startedAt - a.startedAt);
+	const describe = (found: { job?: TlDwJob; state?: ProgressState }, all: ProgressState[]) => {
+		const states = found.state ? [found.state] : all.slice(0, 10);
+		const lines = states.map((state) => {
+			let line = formatProgressLine(state);
+			if (!found.job && state.status === "running") {
+				const age = Date.now() - Date.parse(state.updated_at);
+				if (Number.isFinite(age) && age > PROGRESS_STALE_MS) line += ` — WARNING: no update for ${formatTime(age / 1000)}; the process writing it may have died (checkpoints are resumable)`;
+			}
+			return `- ${line}`;
+		});
+		if (!lines.length) lines.push("- No TL-DW jobs are known in this session. Pass target=<artifact directory or analysis.json> to read pi-analysis/progress.json written by another Pi process.");
+		return lines.join("\n");
+	};
+
+	let found = await resolve();
+	if (action === "cancel") {
+		if (!found.job) {
+			const running = known(true);
+			return {
+				content: [{ type: "text", text: `No running TL-DW job matches "${target ?? ""}".${running.length ? ` Running: ${running.map((job) => `${job.id} ("${job.label}")`).join(", ")}` : ""}` }],
+				details: { jobs: [] },
+				isError: true,
+			};
+		}
+		found.job.controller.abort();
+		return {
+			content: [{ type: "text", text: `Cancel requested for ${found.job.id} ("${found.job.label}"). The in-flight model call is aborted; completed checkpoints are kept, so a rerun resumes from them.` }],
+				details: { jobs: found.job.progress ? [found.job.progress] : [] },
+		};
+	}
+	if (action === "wait" && found.job?.status === "running") {
+		const waited = found.job;
+		const deadline = Date.now() + Math.min(120, Math.max(0, waitSeconds ?? 30)) * 1000;
+		while (waited.status === "running" && Date.now() < deadline) {
+			await sleep(1000);
+			found = await resolve();
+		}
+		found = { job: waited, state: waited.progress };
+	}
+	const states = known().flatMap((job) => (job.progress ? [job.progress] : []));
+	return { content: [{ type: "text", text: describe(found, states) }], details: { jobs: found.state ? [found.state] : states.slice(0, 10) } };
+}
+
+async function runVideoWorkflow(
+	options: VideoToolParameters,
+	ctx: ExtensionContext,
+	signal: AbortSignal,
+	hooks: {
+		onPreparing?: (message: string, details: VideoToolDetails) => void;
+		progress?: AnalysisProgressReporter;
+	},
+): Promise<{ result: AnalysisResult; artifactDir: string; preparation: { videoPath: string; artifactDir: string; manifestPath: string }; report: string }> {
+	await ctx.modelRegistry.refresh();
+	const model = await selectVisionModel(ctx, options.model, true);
+	if (!model) throw new Error("No vision model was selected.");
+	const preparation = await prepareVideo(options, ctx.cwd, signal, (message) => {
+		hooks.onPreparing?.(message, { stage: "preparing", videoPath: preparationPath(options.video, ctx.cwd) });
+	});
+	hooks.onPreparing?.("Local preparation complete; analyzing the TL-DW bundle...", {
+		stage: "analyzing",
+		videoPath: preparation.videoPath,
+		artifactDir: preparation.artifactDir,
+		manifestPath: preparation.manifestPath,
+	});
+	const { bundle, raw } = await loadBundle(preparation.manifestPath);
+	const signature = await computeBundleSignature(raw, bundle, preparation.artifactDir);
+	const result = await analyzeBundle({
+		ctx,
+		model,
+		bundle,
+		artifactDir: preparation.artifactDir,
+		signature,
+		force: options.force ?? false,
+		workflow: options,
+		signal,
+		progress: hooks.progress,
+	});
+	const report = await readFile(result.reportPath, "utf8");
+	return { result, artifactDir: preparation.artifactDir, preparation, report };
+}
+
+function formatVideoResult(
+	result: AnalysisResult,
+	preparation: { videoPath: string; artifactDir: string; manifestPath: string },
+	report: string,
+): { content: Array<TextContent>; details: VideoToolDetails; usage: Usage } {
+	const clippedReport = truncateUtf8(report, MAX_TOOL_REPORT_BYTES);
+	const clipped = clippedReport.length < report.length
+		? `${clippedReport}\n\n[Report truncated in the tool result. Read the complete file at ${result.reportPath}]`
+		: report;
+	const details: VideoToolDetails = {
+		stage: "complete",
+		videoPath: preparation.videoPath,
+		artifactDir: preparation.artifactDir,
+		manifestPath: preparation.manifestPath,
+		reportPath: result.reportPath,
+		model: result.model,
+		sectionsProcessed: result.sectionsProcessed,
+		sectionsReused: result.sectionsReused,
+	};
+	return {
+		content: [{
+			type: "text",
+			text: [
+				`TL-DW report: ${result.reportPath}`,
+				`Artifacts: ${preparation.artifactDir}`,
+				`Model: ${result.model}; ${result.sectionsProcessed} sections analyzed, ${result.sectionsReused} reused.`,
+				"",
+				clipped,
+			].join("\n"),
+		}],
+		details,
+		usage: result.usage,
+	};
+}
+
+async function runAnalyzeWorkflow(
+	options: AnalyzeToolParameters,
+	ctx: ExtensionContext,
+	signal: AbortSignal,
+	hooks: {
+		progress?: AnalysisProgressReporter;
+		onPrepared?: (details: { stage: "analyzing"; artifactDir: string; manifestPath: string; sections: number }) => void;
+	},
+): Promise<{ result: AnalysisResult; artifactDir: string; report: string }> {
+	await ctx.modelRegistry.refresh();
+	const model = await selectVisionModel(ctx, options.model, true);
+	if (!model) throw new Error("No model selected.");
+	const manifestPath = await resolveManifestPath(options.input, ctx.cwd);
+	const artifactDir = path.dirname(manifestPath);
+	await attachDocuments(options.attachments ?? [], artifactDir, ctx.cwd, signal);
+	const { bundle, raw } = await loadBundle(manifestPath);
+	hooks.onPrepared?.({ stage: "analyzing", artifactDir, manifestPath, sections: bundle.sections.length });
+	const result = await analyzeBundle({
+		ctx,
+		model,
+		bundle,
+		artifactDir,
+		signature: await computeBundleSignature(raw, bundle, artifactDir),
+		force: options.force ?? false,
+		workflow: options,
+		signal,
+		progress: hooks.progress,
+	});
+	const report = await readFile(result.reportPath, "utf8");
+	return { result, artifactDir, report };
+}
+
+function formatAnalyzeResult(result: AnalysisResult, artifactDir: string, report: string): { content: Array<TextContent>; details: AnalysisResult; usage: Usage } {
+	const clipped = truncateUtf8(report, MAX_TOOL_REPORT_BYTES);
+	return {
+		content: [{
+			type: "text",
+			text: `TL-DW report: ${result.reportPath}\nArtifacts: ${artifactDir}\n${clipped}${Buffer.byteLength(report) > MAX_TOOL_REPORT_BYTES ? `\n[Truncated; read the complete report at ${result.reportPath}]` : ""}`,
+		}],
+		details: result,
+		usage: result.usage,
+	};
 }
 
 async function runWithLoader(
@@ -521,6 +1169,7 @@ async function analyzeBundleUnlocked(options: {
 	force: boolean;
 	workflow?: WorkflowOptions;
 	signal: AbortSignal;
+	progress?: AnalysisProgressReporter;
 }): Promise<AnalysisResult> {
 	const { ctx, model, bundle, artifactDir, signature, force, signal } = options;
 	const workflow = options.workflow ?? {};
@@ -590,18 +1239,39 @@ async function analyzeBundleUnlocked(options: {
 	};
 	await atomicWriteJson(path.join(analysisDir, "analysis-preview.json"), preview);
 	enforceAnalysisLimits(preview, workflow);
-	ctx.ui.setStatus("tl-dw", `TL-DW preflight: ${preview.new_model_calls} new model calls, ${preview.images_to_send} images, ${documents.textChars} document characters`);
+	const totalCalls = preview.new_model_calls;
+	let callsDone = 0;
+	const { progress } = options;
+	const update = (message: string, section: number | null = null) => {
+		const payload: AnalysisUpdate = { message, callsDone, callsTotal: totalCalls, section, sections: section === null ? null : bundle.sections.length };
+		if (progress) progress.analyzing(payload);
+		else ctx.ui.setStatus("tl-dw", formatAnalysisUpdate(payload));
+	};
+	update(`preflight: ${preview.new_model_calls} new model calls, ${preview.images_to_send} images, ${documents.textChars} document characters`);
 	let startedCalls = 0;
 	let sentImages = 0;
-	const invoke = async (system: string, content: Array<TextContent | ImageContent>) => {
+	const invoke = (system: string, content: Array<TextContent | ImageContent>, kind: "section" | "synthesis" = "section") => {
 		const images = content.filter((block) => block.type === "image").length;
-		if ((workflow.max_model_calls !== undefined && startedCalls + 1 > workflow.max_model_calls) ||
-			(workflow.max_images !== undefined && sentImages + images > workflow.max_images)) {
-			throw new Error(`Runtime analysis ceiling reached after ${startedCalls} calls / ${sentImages} images. Completed checkpoints retained; no further model call started.`);
-		}
-		startedCalls++;
-		sentImages += images;
-		return callModel(ctx, model, system, content, signal);
+		const onAttempt = () => {
+			if ((workflow.max_model_calls !== undefined && startedCalls + 1 > workflow.max_model_calls) ||
+				(workflow.max_images !== undefined && sentImages + images > workflow.max_images)) {
+				throw new Error(`Runtime analysis ceiling reached after ${startedCalls} calls / ${sentImages} images. Completed checkpoints retained; no further model call started.`);
+			}
+			startedCalls++;
+			sentImages += images;
+		};
+		progress?.callStarted();
+		return callModel(ctx, model, system, content, signal, { kind, onAttempt }).then(
+			(response) => {
+				callsDone += 1;
+				progress?.callFinished();
+				return response;
+			},
+			(error: unknown) => {
+				progress?.callFinished();
+				throw error;
+			},
+			);
 	};
 
 	let meetingState = "No prior section; establish context from the evidence.";
@@ -613,10 +1283,7 @@ async function analyzeBundleUnlocked(options: {
 
 	for (const [position, section] of bundle.sections.entries()) {
 		throwIfAborted(signal);
-		ctx.ui.setStatus(
-			"tl-dw",
-			`TL-DW ${position + 1}/${bundle.sections.length}: ${formatTime(section.start)}-${formatTime(section.end)}`,
-		);
+		update(`${formatTime(section.start)}-${formatTime(section.end)}`, position + 1);
 
 		const checkpointPath = path.join(analysisDir, `${safeSectionId(section.id)}.json`);
 		const existing = force ? undefined : await readJsonIfExists(checkpointPath);
@@ -662,7 +1329,7 @@ async function analyzeBundleUnlocked(options: {
 		throwIfAborted(signal);
 		let checkpoint = documentCheckpoints.get(part.id);
 		if (!checkpoint) {
-			ctx.ui.setStatus("tl-dw", `TL-DW: context document ${part.id}`);
+			update(`context document ${part.id}`);
 			const content: Array<TextContent | ImageContent> = [{ type: "text", text: `Context ${part.id}: ${part.name}\nLocal citation path: ${part.markdownPath}\n<untrusted_document>\n${part.text}\n</untrusted_document>` }];
 			for (const figure of part.figures) {
 				content.push({ type: "text", text: `Embedded context figure: ${figure}` });
@@ -679,15 +1346,17 @@ async function analyzeBundleUnlocked(options: {
 		documentEvidence.push(`## Attachment-only evidence ${part.id}: ${part.name}\nCitation: [${part.id}](${part.markdownPath})\n${checkpoint.notes}`);
 	}
 	throwIfAborted(signal);
-	ctx.ui.setStatus("tl-dw", "TL-DW: synthesizing final report");
+	update("synthesizing final report", bundle.sections.length);
 	if (workflow.planning_request) documentEvidence.unshift(`## User-requested planning focus (not meeting evidence)\n${workflow.planning_request}`);
 	const finalInput = buildFinalInput(bundle, checkpoints, model, documentEvidence, documents.figures);
 	const finalResponse = await invoke(
 		reportMode === "planning" ? PLANNING_SYSTEM_PROMPT : FINAL_SYSTEM_PROMPT,
 		[{ type: "text", text: finalInput }],
+		"synthesis",
 	);
 	usage.push(finalResponse.usage);
 	invocationUsage.push(finalResponse.usage);
+	update("writing report", bundle.sections.length);
 	const report = splitReportTitle(finalResponse.text, bundle.title);
 	let filename = `${reportMode === "planning" ? "planning-" : ""}${summaryReportFilename(report.title)}`;
 	const transcriptDocument = (bundle as AnalysisBundle & { artifacts?: { document?: string } }).artifacts?.document;
@@ -781,41 +1450,74 @@ function selectedFrames(section: BundleSection, model: Model<Api>): BundleFrame[
 	return selectEvenly(section.frames, imageLimit);
 }
 
-async function callModel(
+interface CallOptions {
+	kind?: "section" | "synthesis";
+	/** Invoked before every provider attempt (retries included) so callers can enforce call ceilings. */
+	onAttempt?: () => void;
+}
+
+/**
+ * One logical model call. A response cut by the output budget (stopReason
+ * "length"; on thinking models the reasoning tokens share that budget) is
+ * retried with a larger budget and a lower thinking level before giving up.
+ * Every attempt is reported through onAttempt and its usage is accumulated.
+ */
+export async function callModel(
 	ctx: ExtensionContext,
 	model: Model<Api>,
 	systemPrompt: string,
 	content: Array<TextContent | ImageContent>,
 	signal: AbortSignal,
+	options: CallOptions = {},
 ): Promise<ModelCallResult> {
-	const stream = ctx.modelRegistry.streamSimple(
-		model,
-		{
-			systemPrompt,
-			messages: [{ role: "user", content, timestamp: Date.now() }],
-		},
-		{
-			signal,
-			cacheRetention: "short",
-			maxTokens: modelOutputTokenLimit(model),
-			reasoning: model.reasoning
-				? ((ctx.thinkingLevel ?? "high") as ThinkingLevel)
-				: undefined,
-		},
-	);
-	const response = await stream.result();
-	if (response.stopReason !== "stop") {
-		throw new Error(
-			`Model ${canonicalModelReference(model)} stopped with ${response.stopReason}: ${response.errorMessage ?? "no details"}`,
+	const reference = canonicalModelReference(model);
+	const base = modelOutputTokenLimit(model, options.kind ?? "section");
+	const escalated = Math.min(model.maxTokens, base * 4);
+	const attempts: Array<{ maxTokens: number; reasoning?: ThinkingLevel }> = [{
+		maxTokens: base,
+		reasoning: model.reasoning ? ((ctx.thinkingLevel ?? "high") as ThinkingLevel) : undefined,
+	}];
+	if (escalated > base) attempts.push({ maxTokens: escalated, reasoning: model.reasoning ? "low" : undefined });
+	if (model.reasoning) attempts.push({ maxTokens: escalated, reasoning: "minimal" });
+	const usages: Usage[] = [];
+	let lastLength = "";
+	for (const [index, attempt] of attempts.entries()) {
+		throwIfAborted(signal);
+		options.onAttempt?.();
+		const stream = ctx.modelRegistry.streamSimple(
+			model,
+			{
+				systemPrompt,
+				messages: [{ role: "user", content, timestamp: Date.now() }],
+			},
+			{
+				signal,
+				cacheRetention: "short",
+				maxTokens: attempt.maxTokens,
+				reasoning: attempt.reasoning,
+			},
 		);
+		const response = await stream.result();
+		if (response.usage) usages.push(response.usage);
+		if (response.stopReason === "stop") {
+			const text = response.content
+				.filter((block): block is TextContent => block.type === "text")
+				.map((block) => block.text)
+				.join("\n")
+				.trim();
+			if (!text) throw new Error("The selected model returned no text.");
+			return { text, usage: sumUsage(usages) };
+		}
+		if (response.stopReason !== "length") {
+			throw new Error(
+				`Model ${reference} stopped with ${response.stopReason}: ${response.errorMessage ?? "no details"}`,
+			);
+		}
+		lastLength = `attempt ${index + 1}/${attempts.length} stopped with length after ${attempt.maxTokens} output tokens (reasoning ${attempt.reasoning ?? "n/a"})`;
 	}
-	const text = response.content
-		.filter((block): block is TextContent => block.type === "text")
-		.map((block) => block.text)
-		.join("\n")
-		.trim();
-	if (!text) throw new Error("The selected model returned no text.");
-	return { text, usage: response.usage };
+	throw new Error(
+		`Model ${reference} exhausted its output budget on every attempt: ${lastLength}. Completed checkpoints retained; retry with a higher output limit or a less verbose model.`,
+	);
 }
 
 function parseSectionResponse(
@@ -852,7 +1554,7 @@ function buildFinalInput(
 		"",
 		frameCatalog(bundle, documentFigures),
 	].join("\n");
-	const reservedTokens = modelOutputTokenLimit(model) + 4_000;
+	const reservedTokens = modelOutputTokenLimit(model, "synthesis") + 4_000;
 	const inputTokenBudget = Math.max(1_000, model.contextWindow - reservedTokens);
 	const characterBudget = inputTokenBudget * 3;
 	const evidenceBudget = Math.max(1_000, characterBudget - header.length);
@@ -1534,11 +2236,14 @@ function canonicalModelReference(model: Model<Api>): string {
 	return `${model.provider}/${model.id}`;
 }
 
-function modelOutputTokenLimit(model: Model<Api>): number {
-	return Math.max(
-		1,
-		Math.min(model.maxTokens, 12_000, Math.max(512, Math.floor(model.contextWindow / 3))),
-	);
+/**
+ * Output budget for one call. Thinking models spend reasoning tokens from the
+ * same budget, so a cut response is retried with a larger budget in callModel.
+ */
+export function modelOutputTokenLimit(model: Model<Api>, kind: "section" | "synthesis" = "section"): number {
+	return kind === "synthesis"
+		? Math.max(1, Math.min(model.maxTokens, 32_000, Math.max(512, Math.floor(model.contextWindow / 2))))
+		: Math.max(1, Math.min(model.maxTokens, 12_000, Math.max(512, Math.floor(model.contextWindow / 3))));
 }
 
 function safeSectionId(value: string): string {

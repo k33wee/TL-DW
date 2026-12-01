@@ -261,6 +261,21 @@ Re-running the same bundle/model reuses a completed report or section checkpoint
 /tl-dw-analyze output/recording --model provider/model --force
 ```
 
+### Background jobs, progress and retries
+
+Both tools run as **background jobs by default**. `execute` resolves the model and the input, starts the work without awaiting it, and returns a job id immediately, so the conversation is never blocked for the duration of 70+ sequential model calls. Pass `background: false` only when the caller explicitly wants the full report inside the tool result.
+
+- Progress is written atomically to `<artifact dir>/pi-analysis/progress.json` and mirrored in the Pi footer status: current phase (`preparing` or `analyzing`), percentage, `section/sections`, elapsed seconds and ETA. Analysis percentages are exact (`calls_done / calls_total`, where the total includes document parts and the synthesis call); preparation percentages interpolate the Python stage milestones with elapsed time and are flagged `percent_estimated` because the transcriber does not report a ratio.
+- `tl_dw_status` reports every known job, waits up to `wait_seconds` (hard cap 120 s) for a running one, or cancels it while keeping completed checkpoints. Given an artifact directory or `analysis.json` path it reads `progress.json` written by **another** Pi process (for example a headless run), flagging files with no update for ten minutes as stale.
+- On completion the extension injects a `tl-dw-done` message into the session (`triggerTurn` when idle, `followUp` otherwise) so the agent reads the report and answers; failures and cancellations always notify, a successful completion only when `notify` is not `false`. A `/reload`, `/new` or `/resume` aborts in-flight calls of the old runtime; checkpoints make the job resumable, and the progress file records `interrupted`.
+- A response cut by the output budget (`stopReason: "length"`, usually reasoning tokens on a thinking model) is retried with a four-times larger budget and a lower thinking level (`low`, then `minimal`) before failing. Every attempt counts against `max_model_calls`; usage is accumulated across attempts. The synthesis call reserves a larger output budget (32 000 tokens, clamped to the model) because it writes the whole report.
+- The synchronous `/tl-dw-analyze` command also writes `progress.json`, which is how a headless run can be followed:
+
+```bash
+pi -p --no-extensions --no-tools --no-session --model provider/model \
+  -e .pi/extensions/tl-dw.ts "/tl-dw-analyze tl-dw-output/recording"
+```
+
 For one-off extension development without installing the package:
 
 ```bash

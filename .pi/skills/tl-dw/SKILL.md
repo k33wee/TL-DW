@@ -13,7 +13,7 @@ Use `tl_dw_video` for a recording and `tl_dw_analyze` for an existing `analysis.
 ## Procedure
 
 1. Reuse an existing prepared bundle when one belongs to the task: call `tl_dw_analyze`, not `tl_dw_video`, to avoid repeating ASR/OCR. Otherwise identify one local recording; a directory may be passed as `video` only when it contains exactly one supported video. If ambiguous, ask rather than choosing silently.
-2. For a new recording call `tl_dw_video` once. If cancelled, resume only when the user asks to continue; verified completed preparation and model checkpoints are reused. Preserve quality defaults unless the user requests otherwise:
+2. For a new recording call `tl_dw_video` once. Both tools run as **background jobs by default**: the call returns a job id immediately and the conversation stays free, so never pass `background: false` unless the user explicitly wants the tool call to block until the report is complete. After starting a job, tell the user it is running and stop; the completion message (`tl-dw-done`) arrives in the session by itself with the report path, and that is the moment to present the report. If the user asks how far it is, call `tl_dw_status` (`action: status`, or `action: wait` with a bounded `wait_seconds` only when they ask to follow it); for a job started by another Pi process pass the artifact directory as `target` to read `pi-analysis/progress.json`. Do not start a second job for the same bundle: the tool refuses duplicates. If cancelled, resume only when the user asks to continue; verified completed preparation and model checkpoints are reused. Preserve quality defaults unless the user requests otherwise:
    - omit `whisper_language` to auto-detect, or pass an explicit code such as `it` or `en`;
    - omit `hardware_profile` to auto-select;
    - keep frames and OCR enabled;
@@ -22,9 +22,9 @@ Use `tl_dw_video` for a recording and `tl_dw_analyze` for an existing `analysis.
    - set `force` only when the user explicitly asks to discard reusable Pi analysis checkpoints; `force_preparation` separately rebuilds local ASR/frame stages and also needs explicit intent;
    - pass `attachments` only for context files/directories explicitly supplied for the task. Do not discover unrelated documents. Converted text and figures are sent to the model, and prepared context is reused by later analyses of that bundle;
    - for a requested planning deliverable set `report_mode: "planning"` and optionally `planning_request`. Do not manually reconstruct a plan from scratch if the tool can produce it from existing evidence;
-   - pass user-requested call/image ceilings as `max_model_calls` / `max_images`. These fail before spending rather than dropping evidence; they are not currency guarantees;
+   - pass user-requested call/image ceilings as `max_model_calls` / `max_images`. These fail before spending rather than dropping evidence; they are not currency guarantees. A response cut by the model's output budget is retried with a larger budget and lower reasoning, and each attempt counts against the ceiling;
    - do not compress or manually probe/merge audio by default: preparation does those checks. If distinct tracks are ambiguous, ask the user to select an absolute FFprobe stream (`audio_stream`) or approve a mix (`audio_mix`). Quiet samples do not prove full-track silence.
-3. Treat the returned Markdown report as the authoritative summary. Give the user a concise completion note with the report and artifact paths; do not redo or dilute the report unless they ask for a shorter summary or a specific extraction.
+3. Treat the returned Markdown report as the authoritative summary. Give the user a concise completion note with the report and artifact paths; do not redo or dilute the report unless they ask for a shorter summary or a specific extraction. Percentages and ETAs from `progress.json` are exact for model analysis and estimates for local preparation; say which one you are quoting.
 4. If the tool result says its report was truncated, read the complete report from the returned path before answering detailed questions.
 
 ## Privacy and cost
