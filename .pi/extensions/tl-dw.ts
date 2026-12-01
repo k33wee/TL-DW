@@ -736,6 +736,7 @@ function createProgress(options: {
 		preparingLine,
 		analyzing(update) {
 			stopTicker();
+			const changed = state.phase !== "analyzing" || state.message !== update.message;
 			state.phase = "analyzing";
 			state.message = update.message;
 			state.calls_done = update.callsDone;
@@ -752,7 +753,7 @@ function createProgress(options: {
 			} else {
 				state.eta_sec = null;
 			}
-			publish();
+			publish(changed);
 		},
 		callStarted() {
 			callStartedAt = Date.now();
