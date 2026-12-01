@@ -390,7 +390,7 @@ def test_context_directory_bounds_deduplication_and_text_changes(tmp_path):
         first["documents"][0]["markdown_path"]
         != second["documents"][0]["markdown_path"]
     )
-    text.write_text("x" * 200001)
+    text.write_text("x" * 400_001)
     with pytest.raises(ValueError, match="Context exceeds"):
         prepare_documents([text], output)
 

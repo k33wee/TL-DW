@@ -213,7 +213,7 @@ uv run tl-dw --bundle output/recording --attachment specification.docx --attachm
 
 Directory attachments scan supported files at the top level only. Markdown/text, Office/OpenDocument/RTF/EPUB/CSV/PDF and explicit raster images are supported through local conversion. Embedded Office raster figures are normalized, deduplicated and kept with source provenance. **PDF is text-only here**: important embedded/vector diagrams must be supplied as explicit raster attachments. Image-only/scanned PDF conversion fails explicitly rather than sending the file to hosted OCR.
 
-Limits: 20 files, 20 MiB per source, 200,000 total text characters, 40 unique figures, 6 MiB per normalized figure; bounded archive decompression and image pixels. Oversized/unsafe input fails rather than silently dropping context. Documents and diagrams are treated as untrusted evidence, never executable instructions.
+Limits: 20 files, 20 MiB per source, 400,000 total text characters, 40 unique figures, 6 MiB per normalized figure; bounded archive decompression and image pixels. Oversized/unsafe input fails rather than silently dropping context. Documents and diagrams are treated as untrusted evidence, never executable instructions.
 
 In Pi:
 
