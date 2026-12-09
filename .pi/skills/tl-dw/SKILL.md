@@ -10,6 +10,14 @@ This skill and its tools are versioned TL-DW package resources, not personal Pi 
 
 Use `tl_dw_video` for a recording and `tl_dw_analyze` for an existing `analysis.json` or artifact directory. Local preparation probes media, checks disk space, selects audio conservatively, transcribes and extracts frames/OCR. Explicit document attachments are converted locally with embedded raster figures. Model analysis sends bounded evidence to the selected provider.
 
+## Calling the tools (pi 1.8 codemode)
+
+`tl_dw_video`, `tl_dw_analyze` and `tl_dw_status` are `codemode`-exposed in the `tl_dw` namespace:
+they are not declared. Call them from a script (`await tools.tl_dw_video({ video })`), reading the
+parameters with `await describeTool("tl_dw_video")`; the result object carries `jobId`, the progress
+states and the clipped `report` with `reportPath`. For plain tool calls run `tool_search("tl_dw")`
+once.
+
 ## Procedure
 
 1. Reuse an existing prepared bundle when one belongs to the task: call `tl_dw_analyze`, not `tl_dw_video`, to avoid repeating ASR/OCR. Otherwise identify one local recording; a directory may be passed as `video` only when it contains exactly one supported video. If ambiguous, ask rather than choosing silently.

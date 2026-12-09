@@ -261,7 +261,16 @@ Re-running the same bundle/model reuses a completed report or section checkpoint
 /tl-dw-analyze output/recording --model provider/model --force
 ```
 
-### Background jobs, progress and retries
+### Codemode (pi 1.8)
+
+The three tools are `codemode`-exposed in the `tl_dw` namespace (2026-12-09): not declared to the
+model (their schemas are ~1.8k tokens), listed under `## tl_dw` in the codemode description,
+callable from scripts as `tools.tl_dw_video(…)` / `tools.tl_dw_analyze(…)` / `tools.tl_dw_status(…)`
+(read parameters with `describeTool`), and loadable as direct declarations through `tool_search`.
+Inside a script a call resolves to `structuredContent`, which carries `jobId`, the progress states
+and the (clipped) `report` text with `reportPath`.
+
+## Background jobs, progress and retries
 
 Both tools run as **background jobs by default**. `execute` resolves the model and the input, starts the work without awaiting it, and returns a job id immediately, so the conversation is never blocked for the duration of 70+ sequential model calls. Pass `background: false` only when the caller explicitly wants the full report inside the tool result.
 

@@ -19,6 +19,7 @@ import {
 	Type,
 	type Api,
 	type ImageContent,
+	type JsonValue,
 	type Model,
 	type TextContent,
 	type ThinkingLevel,
@@ -29,7 +30,10 @@ import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
 	type ExtensionContext,
+	type ToolDefinition,
+	type ToolNamespace,
 } from "@earendil-works/pi-coding-agent";
+import type { TSchema } from "typebox";
 
 interface BundleFrame {
 	timestamp: number;
@@ -274,8 +278,47 @@ const VIDEO_TOOL_PARAMETERS = Type.Object({
 	})),
 });
 
+/**
+ * pi 1.8 codemode integration (2026-12-09). The three tools are `codemode`-exposed in the `tl_dw`
+ * namespace: not declared to the model (their schemas are ~1.8k tokens), listed under `## tl_dw` in
+ * the codemode description, callable from scripts, loadable as direct declarations by `tool_search`.
+ * Inside a script a call resolves to `structuredContent`, which carries the job id, the progress
+ * states and the (clipped) report text.
+ */
+const TL_DW_NAMESPACE: ToolNamespace = {
+	name: "tl_dw",
+	aliases: ["tl-dw", "tldw"],
+	description:
+		"Turn a local meeting or screen-recording video into a timestamped transcript and an evidence-based summary or operational plan, or re-analyze a prepared bundle with new context documents.",
+	instructions: [
+		"tl_dw_video and tl_dw_analyze run as background jobs by default: the call returns a job id immediately, the completion message (`tl-dw-done`) arrives in the session by itself, and tl_dw_status reports progress (action=wait blocks at most wait_seconds ≤ 120). Never start a second job for the same bundle.",
+		"Keep quality defaults (auto language detection, auto hardware profile, frames and OCR on, the active image-capable model, artifacts in ./tl-dw-output). Pass attachments only for documents the user named for the task. max_model_calls / max_images are hard ceilings that fail before spending.",
+		"The returned Markdown report is the authoritative summary: present it, do not redo it. If structuredContent.report is clipped, read reportPath for the complete text.",
+	].join("\n"),
+};
+
+/** Plain-JSON copy for `structuredContent`: interfaces without an index signature are not assignable to JsonValue. */
+function structured(value: unknown): JsonValue {
+	return JSON.parse(JSON.stringify(value)) as JsonValue;
+}
+
+function tlDwTool<TParams extends TSchema, TDetails = unknown>(
+	definition: ToolDefinition<TParams, TDetails>,
+	keys: readonly string[],
+): ToolDefinition<TParams, TDetails> {
+	return {
+		...definition,
+		namespace: TL_DW_NAMESPACE,
+		exposure: "codemode",
+		outputSchema: Type.Object(
+			Object.fromEntries(["reportPath", ...keys].map((key) => [key, Type.Optional(Type.Unknown())])),
+			{ additionalProperties: true, description: "Job id, progress states and the (clipped) report; see the text result for the prose." },
+		),
+	};
+}
+
 export default function tlDwExtension(pi: ExtensionAPI) {
-	pi.registerTool({
+	pi.registerTool(tlDwTool({
 		name: "tl_dw_video",
 		label: "TL-DW video",
 		description: "Transcribe and analyze one local meeting or screen-recording video with TL-DW, then return its evidence-based Markdown report. This is a long-running, resource-intensive operation: transcription and OCR run locally, then selected frames and transcript sections are sent to the chosen Pi model provider.",
@@ -302,9 +345,9 @@ export default function tlDwExtension(pi: ExtensionAPI) {
 				ctx.ui.setStatus("tl-dw", undefined);
 			}
 		},
-	});
+	}, ["jobId", "status", "progressPath", "artifactDir", "model", "sectionsProcessed", "sectionsReused", "report"]));
 
-	pi.registerTool({
+	pi.registerTool(tlDwTool({
 		name: "tl_dw_analyze",
 		label: "TL-DW prepared analysis",
 		description: "Analyze an existing TL-DW bundle without rerunning transcription or frame/OCR preparation. Optionally add explicit documents or produce operational planning. Prepared context documents are included; bounded evidence is sent to the selected model. Model checkpoints are reused unless force is requested.",
@@ -329,9 +372,9 @@ export default function tlDwExtension(pi: ExtensionAPI) {
 				ctx.ui.setStatus("tl-dw", undefined);
 			}
 		},
-	});
+	}, ["jobId", "status", "artifactDir", "model", "reportPath", "report"]));
 
-	pi.registerTool({
+	pi.registerTool(tlDwTool({
 		name: "tl_dw_status",
 		label: "TL-DW job status",
 		description: "Report, wait for or cancel TL-DW background jobs started by tl_dw_video/tl_dw_analyze. Returns the live percentage, current phase, section counts, elapsed time and ETA read from the in-process job registry or from pi-analysis/progress.json (for a job run by another Pi process). Prefer waiting for the automatic completion message; use wait with a bounded wait_seconds only when the user explicitly asks to follow progress.",
@@ -345,7 +388,7 @@ export default function tlDwExtension(pi: ExtensionAPI) {
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			return statusJobs(params.action ?? "status", params.target, params.wait_seconds, ctx.cwd);
 		},
-	});
+	}, ["action", "jobs"]));
 
 	pi.registerCommand("tl-dw-analyze", {
 		description: "Analyze a TL-DW audio/frame bundle with a chosen vision model",
@@ -786,7 +829,7 @@ async function startBackgroundJob(
 	ctx: ExtensionContext,
 	options: VideoToolParameters | AnalyzeToolParameters,
 	kind: "video" | "analyze",
-): Promise<{ content: Array<TextContent>; details: JobStatusDetails }> {
+): Promise<{ content: Array<TextContent>; structuredContent: JsonValue; details: JobStatusDetails }> {
 	await ctx.modelRegistry.refresh();
 	// Resolve the model now so a missing or non-image model fails in the tool result.
 	const model = await selectVisionModel(ctx, options.model, true);
@@ -845,6 +888,7 @@ async function startBackgroundJob(
 				"The conversation is not blocked. A completion message with the report path arrives automatically when the report is ready; call tl_dw_status (action=status, or action=wait with bounded wait_seconds when the user asks to follow progress) for the live percentage, ETA and section counts. Completed section checkpoints make the job resumable after a cancel or restart.",
 			].join("\n"),
 		}],
+		structuredContent: structured({ jobId: job.id, kind, label: job.label, status: job.status, progressPath: progressPath ?? null, target: job.target, jobs: [progress.state] }),
 		details: { jobs: [progress.state] } satisfies JobStatusDetails,
 	};
 }
@@ -950,7 +994,7 @@ export async function statusJobs(
 	target: string | undefined,
 	waitSeconds: number | undefined,
 	cwd: string,
-): Promise<{ content: Array<TextContent>; details: JobStatusDetails; isError?: boolean }> {
+): Promise<{ content: Array<TextContent>; structuredContent: JsonValue; details: JobStatusDetails; isError?: boolean }> {
 	pruneJobs();
 	const resolve = async (): Promise<{ job?: TlDwJob; state?: ProgressState }> => {
 		if (!target) return {};
@@ -981,6 +1025,7 @@ export async function statusJobs(
 			const running = known(true);
 			return {
 				content: [{ type: "text", text: `No running TL-DW job matches "${target ?? ""}".${running.length ? ` Running: ${running.map((job) => `${job.id} ("${job.label}")`).join(", ")}` : ""}` }],
+				structuredContent: { action, jobs: [] } as unknown as JsonValue,
 				details: { jobs: [] },
 				isError: true,
 			};
@@ -988,7 +1033,8 @@ export async function statusJobs(
 		found.job.controller.abort();
 		return {
 			content: [{ type: "text", text: `Cancel requested for ${found.job.id} ("${found.job.label}"). The in-flight model call is aborted; completed checkpoints are kept, so a rerun resumes from them.` }],
-				details: { jobs: found.job.progress ? [found.job.progress] : [] },
+				structuredContent: structured({ action, jobId: found.job.id, jobs: found.job.progress ? [found.job.progress] : [] }),
+			details: { jobs: found.job.progress ? [found.job.progress] : [] },
 		};
 	}
 	if (action === "wait" && found.job?.status === "running") {
@@ -1001,7 +1047,12 @@ export async function statusJobs(
 		found = { job: waited, state: waited.progress };
 	}
 	const states = known().flatMap((job) => (job.progress ? [job.progress] : []));
-	return { content: [{ type: "text", text: describe(found, states) }], details: { jobs: found.state ? [found.state] : states.slice(0, 10) } };
+	const jobStates = found.state ? [found.state] : states.slice(0, 10);
+	return {
+		content: [{ type: "text", text: describe(found, states) }],
+		structuredContent: structured({ action, jobId: found.job?.id ?? found.state?.job_id ?? null, jobs: jobStates }),
+		details: { jobs: jobStates },
+	};
 }
 
 async function runVideoWorkflow(
@@ -1046,7 +1097,7 @@ function formatVideoResult(
 	result: AnalysisResult,
 	preparation: { videoPath: string; artifactDir: string; manifestPath: string },
 	report: string,
-): { content: Array<TextContent>; details: VideoToolDetails; usage: Usage } {
+): { content: Array<TextContent>; structuredContent: JsonValue; details: VideoToolDetails; usage: Usage } {
 	const clippedReport = truncateUtf8(report, MAX_TOOL_REPORT_BYTES);
 	const clipped = clippedReport.length < report.length
 		? `${clippedReport}\n\n[Report truncated in the tool result. Read the complete file at ${result.reportPath}]`
@@ -1072,6 +1123,8 @@ function formatVideoResult(
 				clipped,
 			].join("\n"),
 		}],
+		// Codemode scripts receive this object instead of the text: it must carry the report itself.
+		structuredContent: structured({ ...details, report: clipped }),
 		details,
 		usage: result.usage,
 	};
@@ -1109,13 +1162,14 @@ async function runAnalyzeWorkflow(
 	return { result, artifactDir, report };
 }
 
-function formatAnalyzeResult(result: AnalysisResult, artifactDir: string, report: string): { content: Array<TextContent>; details: AnalysisResult; usage: Usage } {
+function formatAnalyzeResult(result: AnalysisResult, artifactDir: string, report: string): { content: Array<TextContent>; structuredContent: JsonValue; details: AnalysisResult; usage: Usage } {
 	const clipped = truncateUtf8(report, MAX_TOOL_REPORT_BYTES);
 	return {
 		content: [{
 			type: "text",
 			text: `TL-DW report: ${result.reportPath}\nArtifacts: ${artifactDir}\n${clipped}${Buffer.byteLength(report) > MAX_TOOL_REPORT_BYTES ? `\n[Truncated; read the complete report at ${result.reportPath}]` : ""}`,
 		}],
+		structuredContent: structured({ ...result, artifactDir, report: clipped }),
 		details: result,
 		usage: result.usage,
 	};
